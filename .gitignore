@@ -1,0 +1,15 @@
+# data (large, not versioned)
+dataset/
+input_dataset/
+origin_data/
+output/
+output_dual/
+output_dual_256/
+runs/
+
+# python
+__pycache__/
+*.pyc
+
+# wandb
+wandb/
