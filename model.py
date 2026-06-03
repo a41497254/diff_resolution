@@ -53,9 +53,9 @@ class HSIStream(nn.Module):
         self.pool = nn.MaxPool2d(4)
 
     def forward(self, x):
-        x = self.b3(self.b2(self.b1(x)))
-        x = self.pool(x)
-        return F.adaptive_avg_pool2d(x, 1).flatten(1)
+        t = self.b2(self.b1(x))                 # tap (B, 64, 256, 256)
+        x = self.pool(self.b3(t))
+        return F.adaptive_avg_pool2d(x, 1).flatten(1), t
 
 
 class RGBStream(nn.Module):
@@ -71,34 +71,40 @@ class RGBStream(nn.Module):
         self.d4 = SEConv(128, 256, stride=2, r=r)
 
     def forward(self, x):
-        x = self.r1b(self.r1a(self.d1(x)))
-        x = self.r2b(self.r2a(self.d2(x)))
+        t = self.d2(self.r1b(self.r1a(self.d1(x))))   # tap (B, 64, 64, 64)
+        x = self.r2b(self.r2a(t))
         x = self.r3b(self.r3a(self.d3(x)))
         x = self.d4(x)
-        return F.adaptive_avg_pool2d(x, 1).flatten(1)
+        return F.adaptive_avg_pool2d(x, 1).flatten(1), t
 
 
 class TwoStream(nn.Module):
-    """Fusion: concat -> FC(L2 on W1) -> sigmoid -> FC -> logits."""
-    def __init__(self, num_classes, hsi_bands=24, rgb_ch=3, r=4, mode='both'):
+    """Coupled multi-head. b2/d2 taps -> shared coupling conv -> fused stream.
+    Returns 3 logits: (hsi, rgb, fusion). Decision fusion done at eval time."""
+    def __init__(self, num_classes, hsi_bands=24, rgb_ch=3, r=4, fusion='concat'):
         super().__init__()
-        assert mode in ('both', 'rgb', 'hsi')
-        self.mode = mode
-        self.hsi = HSIStream(hsi_bands, r) if mode != 'rgb' else None
-        self.rgb = RGBStream(rgb_ch, r) if mode != 'hsi' else None
-        feat_dim = (64 if mode != 'rgb' else 0) + (256 if mode != 'hsi' else 0)
-        self.fc1 = nn.Linear(feat_dim, 128)
-        self.fc2 = nn.Linear(128, num_classes)
+        assert fusion in ('concat', 'sum', 'max')
+        self.fusion = fusion
+        self.hsi = HSIStream(hsi_bands, r)
+        self.rgb = RGBStream(rgb_ch, r)
+        self.hsi_pool = nn.MaxPool2d(4)           # 256x256 tap -> 64x64, match RGB tap
+        self.couple = SEConv(64, 128, r=r)        # shared coupling conv (run on both taps)
+        self.head_hsi = nn.Sequential(nn.Linear(64, 128), nn.Sigmoid(), nn.Linear(128, num_classes))
+        self.head_rgb = nn.Sequential(nn.Linear(256, 128), nn.Sigmoid(), nn.Linear(128, num_classes))
+        self.head_fusion = nn.Linear(256 if fusion == 'concat' else 128, num_classes)
+
+    def _couple(self, tap):
+        return F.adaptive_avg_pool2d(self.couple(tap), 1).flatten(1)
 
     def forward(self, rgb, hsi):
-        feats = []
-        if self.mode != 'rgb':
-            feats.append(self.hsi(hsi))
-        if self.mode != 'hsi':
-            feats.append(self.rgb(rgb))
-        y = torch.cat(feats, dim=1) if len(feats) > 1 else feats[0]
-        h = torch.sigmoid(self.fc1(y))
-        return self.fc2(h)
-
-    def fusion_l2(self):
-        return self.fc1.weight.pow(2).sum()
+        h_feat, h_tap = self.hsi(hsi)
+        r_feat, r_tap = self.rgb(rgb)
+        h_c = self._couple(self.hsi_pool(h_tap))
+        r_c = self._couple(r_tap)
+        if self.fusion == 'concat':
+            fuse = torch.cat([h_c, r_c], dim=1)
+        elif self.fusion == 'sum':
+            fuse = h_c + r_c
+        else:
+            fuse = torch.max(h_c, r_c)
+        return self.head_hsi(h_feat), self.head_rgb(r_feat), self.head_fusion(fuse)
